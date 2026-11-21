@@ -42,6 +42,7 @@ efi_file_buffer_t* load_entry_file(CHAR16 *path, CHAR16 *uuid,
                                           int encrypted, CHAR16 *password,
                                           CHAR16 **resolved_path,
                                           entry_volume_t *keep);
+efi_file_buffer_t* load_entry_initrds(boot_entry_t *entry, entry_volume_t *keep);
 
 static inline UINTN strlen8(const CHAR8 *s) {
     UINTN len = 0;

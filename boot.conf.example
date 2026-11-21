@@ -229,11 +229,23 @@ quiet=0
 #   title version linux        required title plus a linux kernel or an efi
 #   efi   initrd options       program; efi-only entries are chainloaded
 #   machine-id architecture    arch mismatch (e.g. EFIARM on x86_64) is skipped
-#   sort-key                   groups sort by ostree index (newest first) then
-#                              alphabetically by sort-key; repeated initrd and
+#   sort-key                   within an OS group, deployments with no boot
+#                              tries left sort last; the rest sort by ostree
+#                              index (newest first), then alphabetically by
+#                              sort-key, then newest version first; groups
+#                              appear in discovery order. Repeated initrd and
 #                              options lines accumulate in order. Entry
 #                              basenames ending in +N-M drive the boot-counter
 #                              (tries-left) rollback behaviour.
+# Without a machine-id line, a Fedora-style "<machine-id>-<version>.conf"
+# filename supplies it. GRUB variables in initrd/options ($kernelopts,
+# $tuned_params, ${name}) take their value from grubenv on the same volume
+# (\grub2\grubenv or \boot\grub2\grubenv), as GRUB would. Unset Fedora
+# placeholders (kernelopts, tuned_params, tuned_initrd) are dropped; any other
+# $ token, and anything inside quotes, is kept as written. Whitespace separates
+# initrd paths, as in GRUB, so quote a path that contains spaces
+# (initrd "/OS Images/initrd.img"). Several initrds are loaded in order and
+# passed to the kernel as one concatenated image.
 #
 
 

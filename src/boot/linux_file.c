@@ -1,5 +1,6 @@
 /* linux_file.c - kernel/initrd file loading and sensitive-buffer wiping */
 #include "linux_internal.h"
+#include "bls_text.h"
 
 static void free_file_buffer(efi_file_buffer_t *buf) {
     if (!buf) return;
@@ -160,4 +161,81 @@ void clear_entry_password(boot_entry_t *entry) {
     while (*p) *p++ = 0;
     efi_free_pool(entry->decrypt_password);
     entry->decrypt_password = NULL;
+}
+
+/* Loads entry->initrd_path for both boot paths (LoadFile2 and raw handover).
+ * A BLS entry with several initrds stores them joined by VISOR_INITRD_SEP;
+ * they are loaded in order and concatenated into one buffer, each piece
+ * padded to 4 bytes so the next cpio archive starts aligned, which is what
+ * the kernel expects (systemd-boot does the same). A single path loads
+ * exactly as load_entry_file() would. Returns NULL if any piece fails. The
+ * caller appends the LUKS keyfile afterwards. */
+efi_file_buffer_t* load_entry_initrds(boot_entry_t *entry, entry_volume_t *keep) {
+    CHAR16 *list = entry->initrd_path;
+    if (!list) return NULL;
+    int sensitive = entry->initrd_encrypted || entry->luks;
+    UINTN len = 0, seps = 0;
+    for (; list[len]; len++) if (list[len] == VISOR_INITRD_SEP) seps++;
+    if (!seps)
+        return load_entry_file(list, entry->uuid, entry->hp_volume,
+                               entry->initrd_encrypted, entry->decrypt_password,
+                               NULL, keep);
+
+    CHAR16 *path = efi_allocate_pool((len + 1) * sizeof(CHAR16));
+    if (!path) return NULL;
+    efi_file_buffer_t *out = NULL;
+    UINTN pieces = 0, i = 0;
+    while (list[i]) {
+        UINTN n = 0;
+        while (list[i] && list[i] != VISOR_INITRD_SEP) path[n++] = list[i++];
+        if (list[i]) i++;
+        if (!n) continue;
+        path[n] = 0;
+        efi_log(L"linux: loading initrd piece");
+        efi_log(path);
+        efi_file_buffer_t *buf = load_entry_file(path, entry->uuid, entry->hp_volume,
+                                                 entry->initrd_encrypted,
+                                                 entry->decrypt_password, NULL, keep);
+        if (!buf) {
+            efi_log(L"ERROR: initrd piece failed to load");
+            goto fail;
+        }
+        pieces++;
+        if (!out) { out = buf; continue; }
+
+        UINTN at, total;
+        if (add_overflow_uintn(out->size, pad4(out->size), &at) ||
+            add_overflow_uintn(at, buf->size, &total)) {
+            free_file_buffer_maybe_wipe(buf, sensitive);
+            goto fail;
+        }
+        efi_file_buffer_t *cat = efi_allocate_pool(sizeof(efi_file_buffer_t));
+        UINT8 *data = cat ? efi_allocate_pool(total) : NULL;
+        if (!data) {
+            if (cat) efi_free_pool(cat);
+            free_file_buffer_maybe_wipe(buf, sensitive);
+            goto fail;
+        }
+        CopyMem(data, out->data, out->size);
+        SetMem(data + out->size, at - out->size, 0);
+        CopyMem(data + at, buf->data, buf->size);
+        cat->data = data;
+        cat->size = total;
+        free_file_buffer_maybe_wipe(out, sensitive);
+        free_file_buffer_maybe_wipe(buf, sensitive);
+        out = cat;
+    }
+    efi_free_pool(path);
+    if (out) {
+        CHAR16 m[80];
+        SPrint(m, sizeof(m), L"linux: concatenated %d initrds, %d bytes",
+               (int)pieces, (int)out->size);
+        efi_log(m);
+    }
+    return out;
+
+fail:
+    efi_free_pool(path);
+    free_file_buffer_maybe_wipe(out, sensitive);
+    return NULL;
 }

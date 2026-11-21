@@ -175,7 +175,7 @@ visor_json_feats := [$(subst $(space),$(visor_comma),$(foreach f,$(VISOR_FEATURE
 FONT    ?= /usr/share/fonts/TTF/JetBrainsMono-Regular.ttf
 FONT_PX ?= 128
 
-.PHONY: all clean install bakefont check-env check-reloc check-keys \
+.PHONY: all clean install bakefont check-env check-reloc check-keys test-bls \
         check-features list-features list-all-features list-all-features-deps \
         FORCE
 
@@ -346,6 +346,15 @@ $(OBJDIR)/%.o: $(SRC_DIR)/%.c
 clean:
 	rm -f $(OBJS) $(OBJS:.o=.d) $(TARGET) visor_x64.efi visor_aa64.efi
 	rm -rf $(BUILD_DIR)
+
+# Host-side tests for the BLS text helpers (no gnu-efi needed).
+HOSTCC ?= cc
+test-bls:
+	@mkdir -p $(BUILD_DIR)
+	$(HOSTCC) -std=c11 -Wall -Wextra -fshort-wchar -DBLS_TEXT_HOST \
+	    -I $(SRC_DIR)/include tools/test_bls.c $(SRC_DIR)/config/bls_text.c \
+	    -o $(BUILD_DIR)/test_bls
+	$(BUILD_DIR)/test_bls
 
 install: $(TARGET)
 	./install.sh

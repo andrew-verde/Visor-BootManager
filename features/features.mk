@@ -161,7 +161,7 @@ FEAT_discover_SRC     := config/config_discover.c
 FEAT_discover_DEPS    :=
 FEAT_discover_STUB    := stub_discover.c
 
-FEAT_bls_SRC          := config/config_bls.c
+FEAT_bls_SRC          := config/config_bls.c config/bls_text.c
 FEAT_bls_DEPS         := discover
 FEAT_bls_STUB         := stub_bls.c
 

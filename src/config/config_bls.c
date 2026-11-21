@@ -1,5 +1,6 @@
 /* config_bls.c - Boot Loader Spec / ostree entry discovery (feature: bls) */
 #include "config_internal.h"
+#include "bls_text.h"
 
 #define MAX_BLS 48
 
@@ -28,7 +29,9 @@ static CHAR16* bls_path_dup(CHAR16 *p) {
     return o;
 }
 
-static void bls_accum(CHAR16 **dst, CHAR16 *val) {
+/* Appends val to *dst, joined by sep; repeated initrd and options lines
+ * accumulate in order. */
+static void bls_accum(CHAR16 **dst, CHAR16 *val, CHAR16 sep) {
     if (!val || !val[0]) return;
     if (!*dst) { *dst = efi_strdup(val); return; }
     UINTN la = 0; while ((*dst)[la]) la++;
@@ -36,10 +39,30 @@ static void bls_accum(CHAR16 **dst, CHAR16 *val) {
     CHAR16 *buf = efi_allocate_pool((la + 1 + lb + 1) * sizeof(CHAR16));
     if (!buf) return;
     for (UINTN i = 0; i < la; i++) buf[i] = (*dst)[i];
-    buf[la] = ' ';
+    buf[la] = sep;
     for (UINTN i = 0; i <= lb; i++) buf[la + 1 + i] = val[i];
     efi_free_pool(*dst);
     *dst = buf;
+}
+
+/* "options" line: expand GRUB variables, then append space-joined. */
+static void bls_add_options(CHAR16 **dst, CHAR16 *val, const bls_env_t *env) {
+    CHAR16 *x = bls_expand(val, env);
+    if (!x) return;
+    bls_accum(dst, x, ' ');
+    efi_free_pool(x);
+}
+
+/* "initrd" line: expand GRUB variables, split into paths, append them as a
+ * VISOR_INITRD_SEP list that the boot paths load and concatenate in order. */
+static void bls_add_initrd(CHAR16 **dst, CHAR16 *val, const bls_env_t *env) {
+    CHAR16 *x = bls_expand(val, env);
+    if (!x) return;
+    CHAR16 *list = bls_initrd_list(x);
+    efi_free_pool(x);
+    if (!list) return;
+    bls_accum(dst, list, VISOR_INITRD_SEP);
+    efi_free_pool(list);
 }
 
 static int bls_arch_ok(CHAR16 *arch) {
@@ -56,7 +79,27 @@ static int bls_arch_ok(CHAR16 *arch) {
 #endif
 }
 
+/* Fedora-style entries ("<32-hex machine-id>-<version>.conf") carry the
+ * machine-id only in the filename. Returns a copy of it, or NULL. */
+static CHAR16* bls_machine_from_name(const CHAR16 *name) {
+    for (UINTN i = 0; i < 32; i++) {
+        CHAR16 c = name[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return NULL;
+    }
+    if (name[32] != '-') return NULL;
+    CHAR16 *o = efi_allocate_pool(33 * sizeof(CHAR16));
+    if (!o) return NULL;
+    for (UINTN i = 0; i < 32; i++) o[i] = name[i];
+    o[32] = 0;
+    return o;
+}
+
 static int bls_deploy_precedes(bls_rec_t *a, bls_rec_t *b, int ia, int ib) {
+    /* Boot counting: an entry with no tries left sorts after every usable
+     * one, as the BLS spec asks, so the default is never an exhausted entry
+     * while a usable one exists. */
+    int xa = (a->tries_left == 0), xb = (b->tries_left == 0);
+    if (xa != xb) return xb;
     int oa = a->ot_idx, ob = b->ot_idx;
     if (oa >= 0 || ob >= 0) {
         /* OSTree titles "(ostree:N)": N=0 is the booted/default deployment,
@@ -72,6 +115,14 @@ static int bls_deploy_precedes(bls_rec_t *a, bls_rec_t *b, int ia, int ib) {
     }
     if (a->sort_key && !b->sort_key) return 1;
     if (!a->sort_key && b->sort_key) return 0;
+    /* Newest version first, as the BLS spec asks when sort-key is absent.
+     * A record with a version sorts before one without. */
+    if (a->version && b->version) {
+        int c = bls_vercmp(a->version, b->version);
+        if (c != 0) return c > 0;
+    } else if (a->version || b->version) {
+        return a->version != NULL;
+    }
     return ia < ib;
 }
 
@@ -126,10 +177,21 @@ static int bls_same_group(bls_rec_t *a, bls_rec_t *b) {
     return eq;
 }
 
+/* Reads the entries in dir. grubenv is the GRUB environment block on the
+ * same volume (\grub2\grubenv next to \loader\entries); variables it
+ * defines are expanded in initrd and options lines, as GRUB would. */
 static void bls_scan(EFI_FILE_PROTOCOL *root, EFI_HANDLE volume, CHAR16 *dir,
-                     bls_rec_t *recs, int *nrec) {
+                     CHAR16 *grubenv, bls_rec_t *recs, int *nrec) {
     EFI_FILE_PROTOCOL *d = efi_open_dir(root, dir);
     if (!d) return;
+    bls_env_t env;
+    CHAR16 *envbuf = read_text_from_root(root, grubenv);
+    bls_env_parse(&env, envbuf);
+    if (env.n) {
+        CHAR16 m[96];
+        SPrint(m, sizeof(m), L"bls: %d grubenv variable(s) from %s", env.n, grubenv);
+        efi_log(m);
+    }
     CHAR16 name[160];
     int is_dir;
     while (*nrec < MAX_BLS && efi_read_dirent(d, name, 160, &is_dir)) {
@@ -158,8 +220,8 @@ static void bls_scan(EFI_FILE_PROTOCOL *root, EFI_HANDLE volume, CHAR16 *dir,
                 else if ((v = bls_field(line, L"linux")))         { if (!r.kernel)  r.kernel  = efi_strdup(v); }
                 else if ((v = bls_field(line, L"efi")))           { if (!r.efi)     r.efi     = efi_strdup(v); }
                 else if ((v = bls_field(line, L"uki")))            { if (!r.efi)     r.efi     = efi_strdup(v); }
-                else if ((v = bls_field(line, L"initrd")))        { bls_accum(&r.initrd, v); }
-                else if ((v = bls_field(line, L"options")))       { bls_accum(&r.options, v); }
+                else if ((v = bls_field(line, L"initrd")))        { bls_add_initrd(&r.initrd, v, &env); }
+                else if ((v = bls_field(line, L"options")))       { bls_add_options(&r.options, v, &env); }
                 else if ((v = bls_field(line, L"machine-id")))    { if (!r.machine) r.machine = efi_strdup(v); }
                 else if ((v = bls_field(line, L"architecture")))  { if (!r.arch)    r.arch    = efi_strdup(v); }
                 else if ((v = bls_field(line, L"sort-key")))      { if (!r.sort_key) r.sort_key = efi_strdup(v); }
@@ -175,6 +237,7 @@ static void bls_scan(EFI_FILE_PROTOCOL *root, EFI_HANDLE volume, CHAR16 *dir,
         if (!r.kernel && r.efi) { r.kernel = r.efi; r.efi = NULL; }
         if (r.title && r.kernel && bls_arch_ok(r.arch)) {
             r.conf = efi_strdup(path);
+            if (!r.machine) r.machine = bls_machine_from_name(name);
             bls_tries(name, &r.tries_left, &r.tries_done);
             r.ot_idx = bls_ostree_idx(r.title);
             recs[(*nrec)++] = r;
@@ -191,6 +254,7 @@ static void bls_scan(EFI_FILE_PROTOCOL *root, EFI_HANDLE volume, CHAR16 *dir,
         }
     }
     d->Close(d);
+    if (envbuf) efi_free_pool(envbuf);
 }
 
 int bls_detect(config_t *config, int quick) {
@@ -204,8 +268,10 @@ int bls_detect(config_t *config, int quick) {
             if (!scope_wants_volume(quick, vols[v])) continue;
             EFI_FILE_PROTOCOL *root = root_from_handle(vols[v]);
             if (!root) continue;
-            bls_scan(root, vols[v], L"\\loader\\entries", recs, &nrec);
-            bls_scan(root, vols[v], L"\\boot\\loader\\entries", recs, &nrec);
+            bls_scan(root, vols[v], L"\\loader\\entries",
+                     L"\\grub2\\grubenv", recs, &nrec);
+            bls_scan(root, vols[v], L"\\boot\\loader\\entries",
+                     L"\\boot\\grub2\\grubenv", recs, &nrec);
             root->Close(root);
         }
         efi_free_pool(vols);
@@ -239,13 +305,14 @@ int bls_detect(config_t *config, int quick) {
             bls_rec_t *r = &recs[idx[k]];
             deps[k].version    = r->version ? efi_strdup(r->version) : efi_strdup(L"unknown");
             deps[k].kernel     = bls_path_dup(r->kernel);
-            deps[k].initrd     = bls_path_dup(r->initrd);
+            deps[k].initrd     = r->initrd ? efi_strdup(r->initrd) : NULL;
             deps[k].cmdline    = r->options ? efi_strdup(r->options) : NULL;
             deps[k].bls_path   = r->conf ? efi_strdup(r->conf) : NULL;
             deps[k].role       = (k == 0) ? DEPLOY_CURRENT : (k == 1 ? DEPLOY_ROLLBACK : DEPLOY_OLDER);
             deps[k].tries_left = r->tries_left;
             deps[k].tries_done = r->tries_done;
             if (!deps[k].version || !deps[k].kernel ||
+                (r->initrd && !deps[k].initrd) ||
                 (r->options && !deps[k].cmdline) ||
                 (r->conf && !deps[k].bls_path))
                 deps_ok = 0;
@@ -255,8 +322,8 @@ int bls_detect(config_t *config, int quick) {
             continue;
         }
 
+        /* Exhausted entries sort last, so the first one is the default. */
         UINTN def = 0;
-        if (n > 1 && deps[0].tries_left == 0) def = 1;
 
         CHAR16 *dispname = base_title_dup(recs[idx[0]].title);
         CHAR16 *dispicon = distro_icon(dispname);

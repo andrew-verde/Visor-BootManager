@@ -421,11 +421,7 @@ EFI_STATUS visor_boot(boot_entry_t *entry, EFI_SYSTEM_TABLE *st) {
         if (entry->initrd_path) {
             efi_log(L"linux: loading initrd for stub (LINUX_EFI_INITRD_MEDIA)");
             efi_log(entry->initrd_path);
-            initrd_buf = load_entry_file(entry->initrd_path, entry->uuid,
-                                         entry->hp_volume,
-                                         entry->initrd_encrypted,
-                                         entry->decrypt_password, NULL,
-                                         &entry_vol);
+            initrd_buf = load_entry_initrds(entry, &entry_vol);
             if (initrd_buf && initrd_buf->data && initrd_buf->size) {
                 status = luks_append_keyfile(entry, &initrd_buf);
                 if (EFI_ERROR(status)) {
